@@ -1,95 +1,249 @@
 /*
-FQNovel Smart Clean JS (Stable)
-适配 Surge v18.1
-重点：阅读页广告 + 10页插入广告
-*/
+ * FQNovel Smart Clean v21
+ * 番茄小说精准广告净化
+ * 重点：阅读页广告（翻页信息流、章末 / 章节断开处广告、10 页插入广告）、开屏 / 横幅
+ * 原则：只删能明确识别的广告；不碰正文、抖音商城、小火人
+ * 适配：Egern / Surge / Quantumult X（http-response，需 MITM 并信任证书）
+ *
+ * 相对 v20 的改动：
+ * 1. 补上 v20 认不出的广告形态：type/cell_type 等字段取 feed_ad、native_ad、card_ad、
+ *    inline_ad、page_ad、chapter_ad、video_ad、text_ad、link_ad 等值；标签直接写“广告”；
+ *    slot_id / rit（穿山甲槽位）、ad_label、ad_position、sponsored 等标识。
+ * 2. 补上“值本身就是广告对象”的删除：广告对象挂在普通键名下时（例如 recommend: {ad_id...}），
+ *    v20 只会删掉它里面的广告键、留下一个空壳，v21 整段删掉。
+ * 3. 加白名单：对象里出现商城 / 订单 / 小火人标识（goods_id、shop_id、sku、fire、streak 等），
+ *    或键名本身就是 mall / goods_list / fire_info 这类，整段原样保留；promotion、banner 这类
+ *    字段只在非白名单对象里删。
+ * 4. 广告开关：show_ad / has_ad 这类布尔开关由 true 改 false（只改开关，不动其它数据）。
+ * 5. 响应超过 10MB 时直接放行，避免大正文导致脚本超时。
+ */
 
 let body = $response.body;
 
-function clean(obj) {
-    if (!obj) return obj;
+// ---------- 工具 ----------
+function normalize(key) {
+    return String(key).replace(/[_-\s]/g, "").toLowerCase();
+}
 
-    // 处理数组
-    if (Array.isArray(obj)) {
-        return obj.map(clean).filter(item => {
-            if (!item) return false;
+// ---------- 白名单：抖音商城 / 小火人 ----------
+// 命中下面任一词干的键，整段数据原样保留
+const protectStems = [
+    "mall", "shop", "store", "goods", "product", "sku",
+    "orderid", "orderno", "orderinfo", "coupon", "cart",
+    "fire", "flame", "streak", "huoren"
+];
 
-            let str = JSON.stringify(item).toLowerCase();
-
-            // 🚫 精准过滤广告块（避免误删正文）
-            if (
-                str.includes("ad") ||
-                str.includes("advert") ||
-                str.includes("banner") ||
-                str.includes("promotion") ||
-                str.includes("commercial") ||
-                str.includes("pangolin") ||
-                str.includes("insertad") ||
-                str.includes("flow_ad") ||
-                str.includes("reader_ad") ||
-                str.includes("chapter_ad")
-            ) {
-                return false;
-            }
-
-            return true;
-        });
+function protectKeyMatch(k) {
+    for (let i = 0; i < protectStems.length; i++) {
+        let s = protectStems[i];
+        if (k === s || k.indexOf(s) === 0 || k.slice(-s.length) === s) return true;
     }
+    return false;
+}
 
-    // 处理对象
-    if (typeof obj === "object") {
-        for (let key in obj) {
-            if (!obj.hasOwnProperty(key)) continue;
+// 值里出现这些词，也保护（只看对象自己那一层的字符串值）
+const protectValues = ["小火人", "抖音商城"];
 
-            let k = key.toLowerCase();
-
-            // 🚫 删除广告字段（核心）
-            if (
-                k.includes("ad") ||
-                k.includes("advert") ||
-                k.includes("banner") ||
-                k.includes("promotion") ||
-                k.includes("insertad") ||
-                k.includes("flow_ad") ||
-                k.includes("reader_ad") ||
-                k.includes("chapter_ad")
-            ) {
-                delete obj[key];
-                continue;
+function isProtected(obj) {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+    for (let key in obj) {
+        if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+        if (protectKeyMatch(normalize(key))) return true;
+        let v = obj[key];
+        if (typeof v === "string") {
+            for (let i = 0; i < protectValues.length; i++) {
+                if (v.indexOf(protectValues[i]) !== -1) return true;
             }
-
-            // 🚫 特殊字段（番茄插页广告关键）
-            if (
-                k === "ads" ||
-                k === "ad_list" ||
-                k === "ad_info" ||
-                k === "flow_ad_list"
-            ) {
-                delete obj[key];
-                continue;
-            }
-
-            obj[key] = clean(obj[key]);
         }
+    }
+    return false;
+}
+
+// ---------- 广告字段：整段删 ----------
+// 键名先规范化（去 _ - 空格、转小写）再比对
+const adKeys = new Set([
+    // v20 已有
+    "ad", "ads", "adinfo", "adlist", "addata", "aditems", "aditem",
+    "adcontent", "adunit", "adslot", "adslots", "admaterials", "admaterial",
+    "adconfig", "adrequest", "adresponse", "admodel", "adstrategy", "adresult",
+    "advert", "advertinfo", "advertisement", "advertisements", "advertising",
+    "banner", "bannerlist", "promotion", "promotions", "commercial", "commercials",
+    "insertad", "insertads", "flowad", "flowads", "flowadlist",
+    "readerad", "readerads", "readeradlist",
+    "chapterad", "chapterads", "chapteradlist",
+    "rewardad", "rewardads", "splashad", "splashads",
+    "interstitialad", "interstitialads",
+    "adid", "adtype", "adsource", "admaterialid", "adpackage",
+    "adtrackurl", "adclickurl",
+    // v21 新增：位置 / 素材 / 标识
+    "adlabel", "adtag", "adtitle", "adtext", "addesc",
+    "adposition", "adpos", "slotid", "rit",
+    "sponsored", "issponsored",
+    "adurl", "adlink", "adlanding", "adclick", "adtrack",
+    "adimpression", "adimage", "advideo",
+    "adcountdown", "adskip", "adclose", "adaction", "adcreative",
+    "adrequestid", "adnetwork", "adplatform", "advertiser",
+    "adformat", "adsize", "adstyle",
+    "adshow", "adview", "adexposure", "adreport", "adlog", "adtrace",
+    "admonitor", "adstat", "adstats",
+    "adext", "adextra", "adparams",
+    // v21 新增：更多广告形态
+    "nativead", "feedad", "inlinead", "contentad", "pagead",
+    "readad", "novelad", "chapterendad", "insertpagead",
+    "textad", "linkad", "videoad", "fullscreenad",
+    "floatad", "floatads", "popupad", "dialogad", "cardad", "cellad",
+    "bannerad"
+]);
+
+// 复合广告字段：xxx + ad + 后缀
+function isAdKey(key) {
+    let k = normalize(key);
+    if (adKeys.has(k)) return true;
+    if (/^(reader|chapter|flow|insert|insertpage|readpage|splash|reward|interstitial|native|feed|inline|page|video|text|link|banner|float|popup|dialog|content|novel)(end)?ads?(info|list|data|item|position|pos|label|tag|type|url|id|slot|config|request|response|material|source|click|track|count)?$/.test(k)) {
+        return true;
+    }
+    return false;
+}
+
+// ---------- 广告类型值 ----------
+// 类型类字段的取值，先规范化再比对
+const adTypeValues = new Set([
+    "ad", "ads", "advert", "advertisement", "advertising",
+    "banner", "bannerad", "insertad", "flowad", "feedad", "nativead",
+    "cardad", "inlinead", "pagead", "chapterad", "readerad",
+    "videoad", "textad", "linkad", "splashad", "rewardad",
+    "interstitialad", "fullscreenad", "floatad", "popupad", "dialogad",
+    "sponsored",
+    "adbanner", "adcard", "adnative", "adfeed", "advideo", "adtext",
+    "adlink", "adpage", "adchapter", "adreader", "adsplash",
+    "adreward", "adinterstitial", "adfullscreen", "adfloat",
+    "adpopup", "addialog", "adinline", "adcontent", "adnovel"
+]);
+
+const adTypeKeys = new Set([
+    "type", "itemtype", "celltype", "viewtype", "cardtype",
+    "contenttype", "schematype", "subtype", "layouttype",
+    "moduletype", "blocktype", "componenttype", "templatetype", "kind"
+]);
+
+function isAdType(key, value) {
+    let k = normalize(key);
+    if (k === "isad" || k === "isadvertisement" || k === "issponsored" || k === "sponsored") {
+        return value === true || value === 1 || value === "1";
+    }
+    if (adTypeKeys.has(k) && typeof value === "string") {
+        let v = normalize(value);
+        if (adTypeValues.has(v)) return true;
+        let t = value.trim();
+        if (t === "广告" || t.indexOf("广告") === 0) return true;
+    }
+    return false;
+}
+
+// ---------- 广告对象标识 ----------
+// 强标识：出现一个、值非空，即判定为广告对象
+const strongMarkers = new Set([
+    "adid", "creativeid", "adslotid", "admaterialid", "slotid", "rit",
+    "adsource", "advertiserid", "advertiser",
+    "adlabel", "adposition", "adpos",
+    "adurl", "adlink", "landingurl",
+    "adcreative", "adrequestid", "adnetwork", "adplatform",
+    "adtext", "addesc", "adtitle", "adimage", "advideo", "adtag",
+    "adclickurl", "adtrackurl"
+]);
+
+// 弱标识：单独出现不算，凑够两个才算（避免误删带链接的正常内容）
+const weakMarkers = new Set([
+    "clickurl", "trackurl", "impressionurl", "landingpage",
+    "deeplink", "actionurl", "targeturl", "jumpurl"
+]);
+
+function isAdObject(obj) {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+    if (isProtected(obj)) return false;
+    let weak = 0;
+    for (let key in obj) {
+        if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+        let k = normalize(key);
+        let value = obj[key];
+        if (isAdType(key, value)) return true;
+        // 标签直接写“广告”
+        if ((k === "label" || k === "tag" || k === "adlabel" || k === "adtag") && typeof value === "string") {
+            let t = value.trim();
+            if (t === "广告" || t.indexOf("广告") === 0) return true;
+        }
+        if (strongMarkers.has(k)) {
+            if (value !== null && value !== "" && value !== false && value !== 0) return true;
+        }
+        if (weakMarkers.has(k)) {
+            if (value !== null && value !== "" && value !== false && value !== 0) weak++;
+        }
+    }
+    return weak >= 2;
+}
+
+// ---------- 递归净化 ----------
+// depth = 0 是响应根对象，不套白名单（根上挂商城入口很正常，不能整段跳过）
+function clean(obj, depth) {
+    if (obj === null || obj === undefined) return obj;
+
+    if (typeof obj === "object") {
+        // 白名单对象：整段原样保留
+        if (depth > 0 && isProtected(obj)) return obj;
+
+        if (Array.isArray(obj)) {
+            let result = [];
+            for (let i = 0; i < obj.length; i++) {
+                let item = obj[i];
+                if (item === null || item === undefined) continue;
+                if (typeof item === "object" && !Array.isArray(item)) {
+                    if (isProtected(item)) { result.push(item); continue; }
+                    if (isAdObject(item)) continue;
+                }
+                result.push(clean(item, depth + 1));
+            }
+            return result;
+        }
+
+        let result = {};
+        for (let key in obj) {
+            if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+            // 白名单键：整段原样保留（商城列表、小火人数据等）
+            if (protectKeyMatch(normalize(key))) {
+                result[key] = obj[key];
+                continue;
+            }
+            // 删除明确的广告字段
+            if (isAdKey(key)) continue;
+            let value = obj[key];
+            // 删除明确标记为广告的字段
+            if (isAdType(key, value)) continue;
+            // 广告开关：关掉（只改布尔开关，不动其它数据）
+            let k = normalize(key);
+            if ((k === "showad" || k === "hasad" || k === "needad" || k === "showads" || k === "hasads") && value === true) {
+                result[key] = false;
+                continue;
+            }
+            // 值本身就是广告对象：整段删掉（白名单对象除外）
+            if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+                if (!isProtected(value) && isAdObject(value)) continue;
+            }
+            result[key] = clean(value, depth + 1);
+        }
+        return result;
     }
 
     return obj;
 }
 
 try {
-    let json = JSON.parse(body);
-
-    // 🔥 关键：处理顶层常见广告结构
-    if (json.data) {
-        json.data = clean(json.data);
-    } else {
-        json = clean(json);
+    if (typeof body === "string" && body.length > 0 && body.length <= 10 * 1024 * 1024) {
+        let json = JSON.parse(body);
+        json = clean(json, 0);
+        body = JSON.stringify(json);
     }
-
-    body = JSON.stringify(json);
-
 } catch (e) {
-    // 非JSON直接返回
+    // 非 JSON 或解析失败时保留原始响应
 }
 
 $done({ body });
