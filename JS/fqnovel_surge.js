@@ -1,21 +1,21 @@
 /*
- * FQNovel Smart Clean v21
+ * FQNovel Smart Clean v22
  * 番茄小说精准广告净化
  * 重点：阅读页广告（翻页信息流、章末 / 章节断开处广告、10 页插入广告）、开屏 / 横幅
- * 原则：只删能明确识别的广告；不碰正文、抖音商城、小火人
+ * 原则：只删能明确识别的广告；不碰正文、推荐、段评、抖音商城、小火人
  * 适配：Egern / Surge / Quantumult X（http-response，需 MITM 并信任证书）
  *
- * 相对 v20 的改动：
- * 1. 补上 v20 认不出的广告形态：type/cell_type 等字段取 feed_ad、native_ad、card_ad、
- *    inline_ad、page_ad、chapter_ad、video_ad、text_ad、link_ad 等值；标签直接写“广告”；
- *    slot_id / rit（穿山甲槽位）、ad_label、ad_position、sponsored 等标识。
- * 2. 补上“值本身就是广告对象”的删除：广告对象挂在普通键名下时（例如 recommend: {ad_id...}），
- *    v20 只会删掉它里面的广告键、留下一个空壳，v21 整段删掉。
- * 3. 加白名单：对象里出现商城 / 订单 / 小火人标识（goods_id、shop_id、sku、fire、streak 等），
- *    或键名本身就是 mall / goods_list / fire_info 这类，整段原样保留；promotion、banner 这类
- *    字段只在非白名单对象里删。
- * 4. 广告开关：show_ad / has_ad 这类布尔开关由 true 改 false（只改开关，不动其它数据）。
- * 5. 响应超过 10MB 时直接放行，避免大正文导致脚本超时。
+ * 相对 v21 的改动（修复 v20 模块上线后推荐、段评加载不出来的问题）：
+ * 1. 前置检查：响应里没有任何广告特征时，原样返回，不解析、不改写。
+ *    推荐、段评这类正常响应不再经过 JSON 往返，不会被误伤。
+ * 2. 保护 19 位大 ID：book_id / chapter_id / comment_id 这类数字先包成占位字符串，
+ *    改完再原样还原。JSON.parse 会把 19 位整数精度弄丢，之前可能导致客户端翻页、点赞
+ *    用的 ID 对不上，直接加载失败。
+ * 3. 删掉弱标识规则：click_url + track_url 成对出现不再判定为广告。
+ *    推荐位、分享卡片也带点击和统计链接，之前会被整段删掉。
+ * 4. banner / promotion / commercial 不再整段删：这些是通用键名，推荐轮播图、
+ *    图书推广也用它们，之前会把推荐位清空。真正的横幅广告由广告标识识别，
+ *    或走网络层拦截。
  */
 
 let body = $response.body;
@@ -23,6 +23,19 @@ let body = $response.body;
 // ---------- 工具 ----------
 function normalize(key) {
     return String(key).replace(/[_-\s]/g, "").toLowerCase();
+}
+
+// ---------- v22 前置检查：没有广告特征就原样返回 ----------
+// 只认明确的广告证据，不认 banner / promotion 这类通用键名
+var HINT_KEYS = "ad|ads|adinfo|adlist|addata|aditems|aditem|adcontent|adunit|adslot|adslots|admaterials|admaterial|adconfig|adrequest|adresponse|admodel|adstrategy|adresult|advert|advertinfo|advertisement|advertisements|advertising|insertad|insertads|flowad|flowads|flowadlist|readerad|readerads|readeradlist|chapterad|chapterads|chapteradlist|rewardad|rewardads|splashad|splashads|interstitialad|interstitialads|adid|adtype|adsource|admaterialid|adpackage|adtrackurl|adclickurl|adlabel|adtag|adtitle|adtext|addesc|adposition|adpos|slotid|rit|sponsored|issponsored|adurl|adlink|adlanding|adclick|adtrack|adimpression|adimage|advideo|adcountdown|adskip|adclose|adaction|adcreative|adrequestid|adnetwork|adplatform|advertiser|adformat|adsize|adstyle|adshow|adview|adexposure|adreport|adlog|adtrace|admonitor|adstat|adstats|adext|adextra|adparams|nativead|feedad|inlinead|contentad|pagead|readad|novelad|chapterendad|insertpagead|textad|linkad|videoad|fullscreenad|floatad|floatads|popupad|dialogad|cardad|cellad|bannerad";
+var HINT_VALUES = "ad|ads|advert|advertisement|advertising|sponsored|feedad|nativead|cardad|inlinead|pagead|chapterad|readerad|flowad|insertad|bannerad|videoad|textad|linkad|splashad|rewardad|interstitialad|fullscreenad|floatad|popupad|dialogad";
+
+function hasAdHint(s) {
+    if (s.indexOf("广告") !== -1) return true;
+    var t = s.replace(/[_-\s]/g, "").toLowerCase();
+    if (new RegExp('"(' + HINT_KEYS + ')"\\s*:').test(t)) return true;
+    if (new RegExp('"(' + HINT_VALUES + ')"').test(t)) return true;
+    return false;
 }
 
 // ---------- 白名单：抖音商城 / 小火人 ----------
@@ -61,13 +74,12 @@ function isProtected(obj) {
 
 // ---------- 广告字段：整段删 ----------
 // 键名先规范化（去 _ - 空格、转小写）再比对
+// v22：删掉 banner / promotion / commercial（通用键名，推荐轮播和图书推广也用）
 const adKeys = new Set([
-    // v20 已有
     "ad", "ads", "adinfo", "adlist", "addata", "aditems", "aditem",
     "adcontent", "adunit", "adslot", "adslots", "admaterials", "admaterial",
     "adconfig", "adrequest", "adresponse", "admodel", "adstrategy", "adresult",
     "advert", "advertinfo", "advertisement", "advertisements", "advertising",
-    "banner", "bannerlist", "promotion", "promotions", "commercial", "commercials",
     "insertad", "insertads", "flowad", "flowads", "flowadlist",
     "readerad", "readerads", "readeradlist",
     "chapterad", "chapterads", "chapteradlist",
@@ -142,6 +154,7 @@ function isAdType(key, value) {
 
 // ---------- 广告对象标识 ----------
 // 强标识：出现一个、值非空，即判定为广告对象
+// v22：删掉弱标识规则（click_url + track_url 成对即判广告），推荐位和分享卡片也带这两类链接
 const strongMarkers = new Set([
     "adid", "creativeid", "adslotid", "admaterialid", "slotid", "rit",
     "adsource", "advertiserid", "advertiser",
@@ -152,16 +165,9 @@ const strongMarkers = new Set([
     "adclickurl", "adtrackurl"
 ]);
 
-// 弱标识：单独出现不算，凑够两个才算（避免误删带链接的正常内容）
-const weakMarkers = new Set([
-    "clickurl", "trackurl", "impressionurl", "landingpage",
-    "deeplink", "actionurl", "targeturl", "jumpurl"
-]);
-
 function isAdObject(obj) {
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
     if (isProtected(obj)) return false;
-    let weak = 0;
     for (let key in obj) {
         if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
         let k = normalize(key);
@@ -175,11 +181,8 @@ function isAdObject(obj) {
         if (strongMarkers.has(k)) {
             if (value !== null && value !== "" && value !== false && value !== 0) return true;
         }
-        if (weakMarkers.has(k)) {
-            if (value !== null && value !== "" && value !== false && value !== 0) weak++;
-        }
     }
-    return weak >= 2;
+    return false;
 }
 
 // ---------- 递归净化 ----------
@@ -238,9 +241,15 @@ function clean(obj, depth) {
 
 try {
     if (typeof body === "string" && body.length > 0 && body.length <= 10 * 1024 * 1024) {
-        let json = JSON.parse(body);
-        json = clean(json, 0);
-        body = JSON.stringify(json);
+        // v22：没有广告特征的响应直接放行，不解析、不改写
+        if (hasAdHint(body)) {
+            // v22：保护 16 位以上大 ID（book_id / chapter_id / comment_id），
+            // 先包成占位字符串，改完再原样还原，避免 JSON.parse 精度丢失
+            let guarded = body.replace(/("[^"\\]*(?:\\.[^"\\]*)*"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"__BIGNUM__$2"');
+            let json = JSON.parse(guarded);
+            json = clean(json, 0);
+            body = JSON.stringify(json).replace(/"__BIGNUM__(-?\d{16,})"/g, "$1");
+        }
     }
 } catch (e) {
     // 非 JSON 或解析失败时保留原始响应
