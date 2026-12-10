@@ -1,9 +1,18 @@
 /*
- * FQNovel Smart Clean v22
+ * FQNovel Smart Clean v23
  * 番茄小说精准广告净化
  * 重点：阅读页广告（翻页信息流、章末 / 章节断开处广告、10 页插入广告）、开屏 / 横幅
- * 原则：只删能明确识别的广告；不碰正文、推荐、段评、抖音商城、小火人
+ * 原则：只删能明确识别的广告；不碰正文、推荐、段评、听书、抖音商城、小火人
  * 适配：Egern / Surge / Quantumult X（http-response，需 MITM 并信任证书）
+ *
+ * 相对 v22 的改动（修复 v22 上线后听书播不出来的问题）：
+ * 1. 音频直通：请求 URL 含 /reader/audio/（听书 playinfo 接口）时，响应原样返回，
+ *    不解析、不改写。听书音频地址就来自这个接口（data[0].main_url），音频条目
+ *    可能带 ad_id / ad_url（听书的音频广告机制），v22 的 isAdObject 会把整个
+ *    条目连同 main_url 一起删掉，data 变空数组，听书就拿不到音频地址。
+ *    音频接口不返回阅读页广告，根本不需要清洗，直接放行最安全。
+ * 2. 模块里的 fqnovelvod 重写同步收窄：只拦 .mp4 视频广告，不再拦 /video/ 下
+ *    的所有文件，.m4a 音频文件可以正常下载（见模块文件注释）。
  *
  * 相对 v21 的改动（修复 v20 模块上线后推荐、段评加载不出来的问题）：
  * 1. 前置检查：响应里没有任何广告特征时，原样返回，不解析、不改写。
@@ -239,8 +248,17 @@ function clean(obj, depth) {
     return obj;
 }
 
+// ---------- v23 音频直通：听书 playinfo 响应原样返回 ----------
+// 听书音频地址来自 reading.snssdk.com/reading/reader/audio/playinfo/，
+// 响应 data[0].main_url 就是音频文件地址。音频条目可能带 ad_id / ad_url
+//（听书的音频广告机制），v22 的 isAdObject 会把整个条目连同 main_url
+// 一起删掉，data 变空数组，听书就拿不到音频地址。
+// 音频接口不返回阅读页广告，不需要清洗，直接放行。
+var reqUrl = (typeof $request !== "undefined" && $request && $request.url) ? $request.url : "";
+var isAudio = reqUrl.indexOf("/reader/audio/") !== -1;
+
 try {
-    if (typeof body === "string" && body.length > 0 && body.length <= 10 * 1024 * 1024) {
+    if (!isAudio && typeof body === "string" && body.length > 0 && body.length <= 10 * 1024 * 1024) {
         // v22：没有广告特征的响应直接放行，不解析、不改写
         if (hasAdHint(body)) {
             // v22：保护 16 位以上大 ID（book_id / chapter_id / comment_id），
