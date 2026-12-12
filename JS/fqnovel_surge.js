@@ -1,10 +1,21 @@
 /*
- * FQNovel Smart Clean v24
+ * FQNovel Smart Clean v25
  * 番茄小说精准广告净化
  * 重点：阅读页广告（翻页信息流、章末 / 章节断开处广告、10 页插入广告）、开屏 / 横幅
  * 原则：只删能明确识别的广告；不碰正文、推荐、段评、听书、抖音商城、小火人
  * 适配：Egern / Surge / Quantumult X（http-response，需 MITM 并信任证书）
  *
+ * 相对 v24 的改动（2026-12-13，Vale 阅读页截图：章节中间插入短剧推广卡）：
+ * 阅读页章节中间会插入短剧推广卡（封面视频 +「播放全集」按钮 + 全 N 集），
+ * 它不是穿山甲广告，数据里没有 ad_id / rit / slotid 这类广告标识，
+ * v24 的广告识别完全碰不到它；如果整份响应只有这张卡、没有其它广告特征，
+ * 前置检查还会直接放行、连清洗都不跑。
+ * 1. 新增短剧推广卡识别：对象带 playlet / shortdrama / duanju 等短剧字段，
+ *    且带集数 / 播放 / 视频字段，或字符串值里有「播放全集」，判定为推广卡整段删。
+ * 2. 只在阅读上下文（请求 URL 含 reader / chapter / content）里删短剧卡，
+ *    书城底部的「短剧」入口和短剧内容本身不受影响。
+ * 3. 前置检查同步：阅读上下文的响应里出现短剧特征也触发清洗。
+ * 其余逻辑和 v24 一致（听书直通、白名单、大 ID 保护都不变）。
  * 相对 v23 的改动（v23 上线后听书还是播不出来）：
  * 1. 模块里的 fqnovelvod 重写整条删掉：听书音频就是 VOD 文件，走
  *    /video/ 路径，无法确认后缀到底是 .m4a 还是 .mp4——只拦 .mp4
@@ -49,8 +60,16 @@ function normalize(key) {
 var HINT_KEYS = "ad|ads|adinfo|adlist|addata|aditems|aditem|adcontent|adunit|adslot|adslots|admaterials|admaterial|adconfig|adrequest|adresponse|admodel|adstrategy|adresult|advert|advertinfo|advertisement|advertisements|advertising|insertad|insertads|flowad|flowads|flowadlist|readerad|readerads|readeradlist|chapterad|chapterads|chapteradlist|rewardad|rewardads|splashad|splashads|interstitialad|interstitialads|adid|adtype|adsource|admaterialid|adpackage|adtrackurl|adclickurl|adlabel|adtag|adtitle|adtext|addesc|adposition|adpos|slotid|rit|sponsored|issponsored|adurl|adlink|adlanding|adclick|adtrack|adimpression|adimage|advideo|adcountdown|adskip|adclose|adaction|adcreative|adrequestid|adnetwork|adplatform|advertiser|adformat|adsize|adstyle|adshow|adview|adexposure|adreport|adlog|adtrace|admonitor|adstat|adstats|adext|adextra|adparams|nativead|feedad|inlinead|contentad|pagead|readad|novelad|chapterendad|insertpagead|textad|linkad|videoad|fullscreenad|floatad|floatads|popupad|dialogad|cardad|cellad|bannerad";
 var HINT_VALUES = "ad|ads|advert|advertisement|advertising|sponsored|feedad|nativead|cardad|inlinead|pagead|chapterad|readerad|flowad|insertad|bannerad|videoad|textad|linkad|splashad|rewardad|interstitialad|fullscreenad|floatad|popupad|dialogad";
 
-function hasAdHint(s) {
+function hasAdHint(s, isReaderCtx) {
     if (s.indexOf("广告") !== -1) return true;
+    // v25：阅读上下文里出现短剧推广特征，也要跑清洗（卡本身没有广告标识）
+    if (isReaderCtx) {
+        if (s.indexOf("播放全集") !== -1 || s.indexOf("短剧") !== -1) return true;
+        var low = s.toLowerCase();
+        if (low.indexOf("playlet") !== -1 || low.indexOf("shortdrama") !== -1 ||
+            low.indexOf("shortplay") !== -1 || low.indexOf("minidrama") !== -1 ||
+            low.indexOf("duanju") !== -1 || low.indexOf("hongguo") !== -1) return true;
+    }
     var t = s.replace(/[_-\s]/g, "").toLowerCase();
     if (new RegExp('"(' + HINT_KEYS + ')"\\s*:').test(t)) return true;
     if (new RegExp('"(' + HINT_VALUES + ')"').test(t)) return true;
@@ -204,6 +223,40 @@ function isAdObject(obj) {
     return false;
 }
 
+// ---------- v25 短剧推广卡识别 ----------
+// 章节中间插入的短剧推广卡（封面视频 +「播放全集」+ 全 N 集）不是穿山甲广告，
+// 没有 ad_id / rit / slotid，靠短剧字段 + 集数/播放字段，或「播放全集」文案识别。
+// 只在阅读上下文（URL 含 reader / chapter / content）里删，短剧入口和内容不受影响。
+var isReaderCtx = false;
+const dramaStems = ["playlet", "shortdrama", "shortplay", "minidrama", "duanju", "hongguo"];
+const dramaSupport = ["episode", "playurl", "videourl", "seriesid", "dramaid", "totalepisodes", "episodecount"];
+
+function isDramaCard(obj) {
+    if (!isReaderCtx) return false;
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+    if (isProtected(obj)) return false;
+    let stemHit = false, supportHit = false, playAllHit = false, dramaTextHit = false;
+    for (let key in obj) {
+        if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+        let k = normalize(key);
+        for (let i = 0; i < dramaStems.length; i++) {
+            if (k.indexOf(dramaStems[i]) !== -1) { stemHit = true; break; }
+        }
+        for (let i = 0; i < dramaSupport.length; i++) {
+            if (k.indexOf(dramaSupport[i]) !== -1) { supportHit = true; break; }
+        }
+        let v = obj[key];
+        if (typeof v === "string") {
+            if (v.indexOf("播放全集") !== -1) playAllHit = true;
+            if (v.indexOf("短剧") !== -1 || v.indexOf("全集") !== -1) dramaTextHit = true;
+        }
+    }
+    if (playAllHit) return true;
+    if (stemHit && supportHit) return true;
+    if (stemHit && dramaTextHit) return true;
+    return false;
+}
+
 // ---------- 递归净化 ----------
 // depth = 0 是响应根对象，不套白名单（根上挂商城入口很正常，不能整段跳过）
 function clean(obj, depth) {
@@ -221,6 +274,7 @@ function clean(obj, depth) {
                 if (typeof item === "object" && !Array.isArray(item)) {
                     if (isProtected(item)) { result.push(item); continue; }
                     if (isAdObject(item)) continue;
+                    if (isDramaCard(item)) continue;
                 }
                 result.push(clean(item, depth + 1));
             }
@@ -249,6 +303,7 @@ function clean(obj, depth) {
             // 值本身就是广告对象：整段删掉（白名单对象除外）
             if (value !== null && typeof value === "object" && !Array.isArray(value)) {
                 if (!isProtected(value) && isAdObject(value)) continue;
+                if (!isProtected(value) && isDramaCard(value)) continue;
             }
             result[key] = clean(value, depth + 1);
         }
@@ -266,11 +321,13 @@ function clean(obj, depth) {
 // 音频接口不返回阅读页广告，不需要清洗，直接放行。
 var reqUrl = (typeof $request !== "undefined" && $request && $request.url) ? $request.url : "";
 var isAudio = reqUrl.indexOf("/reader/audio/") !== -1;
+// v25：阅读上下文（章节内容 / 阅读器接口），短剧推广卡只在这里删
+isReaderCtx = /reader|chapter|content/.test(reqUrl);
 
 try {
     if (!isAudio && typeof body === "string" && body.length > 0 && body.length <= 10 * 1024 * 1024) {
         // v22：没有广告特征的响应直接放行，不解析、不改写
-        if (hasAdHint(body)) {
+        if (hasAdHint(body, isReaderCtx)) {
             // v22：保护 16 位以上大 ID（book_id / chapter_id / comment_id），
             // 先包成占位字符串，改完再原样还原，避免 JSON.parse 精度丢失
             let guarded = body.replace(/("[^"\\]*(?:\\.[^"\\]*)*"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"__BIGNUM__$2"');
