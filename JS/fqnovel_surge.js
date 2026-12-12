@@ -1,10 +1,19 @@
 /*
- * FQNovel Smart Clean v25
+ * FQNovel Smart Clean v26
  * 番茄小说精准广告净化
  * 重点：阅读页广告（翻页信息流、章末 / 章节断开处广告、10 页插入广告）、开屏 / 横幅
  * 原则：只删能明确识别的广告；不碰正文、推荐、段评、听书、抖音商城、小火人
  * 适配：Egern / Surge / Quantumult X（http-response，需 MITM 并信任证书）
  *
+ * 相对 v25 的改动（2026-12-13，Vale 反馈 Egern 装 v27 模块后听书不能播，
+ * 关掉模块能播）：
+ * 1. 短剧卡判定收紧：「播放全集」文案单独出现不再删，必须同时带短剧字段
+ *    或集数/播放字段。听书数据也可能带「全集」类文案，v25 的判定太宽，
+ *    可能把听书条目误删。
+ * 2. 听书数据保护：对象带 main_url / audio_url / tts / listen 等听书字段时，
+ *    永不判定为短剧卡。
+ * 其余逻辑和 v25 一致。模块 v28 同步拿掉 MITM 列表里的 *.fqnovelvod.com
+ *（听书音频 CDN，没有重写和脚本在用，MITM 它纯属风险）。
  * 相对 v24 的改动（2026-12-13，Vale 阅读页截图：章节中间插入短剧推广卡）：
  * 阅读页章节中间会插入短剧推广卡（封面视频 +「播放全集」按钮 + 全 N 集），
  * 它不是穿山甲广告，数据里没有 ad_id / rit / slotid 这类广告标识，
@@ -230,6 +239,8 @@ function isAdObject(obj) {
 var isReaderCtx = false;
 const dramaStems = ["playlet", "shortdrama", "shortplay", "minidrama", "duanju", "hongguo"];
 const dramaSupport = ["episode", "playurl", "videourl", "seriesid", "dramaid", "totalepisodes", "episodecount"];
+// v26：听书字段保护，带这些键的对象永不判定为短剧卡
+const audioStems = ["mainurl", "audiourl", "audioid", "audioinfo", "tts", "listen", "voice", "audiodata", "audiochapter"];
 
 function isDramaCard(obj) {
     if (!isReaderCtx) return false;
@@ -239,6 +250,9 @@ function isDramaCard(obj) {
     for (let key in obj) {
         if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
         let k = normalize(key);
+        for (let i = 0; i < audioStems.length; i++) {
+            if (k.indexOf(audioStems[i]) !== -1) return false;
+        }
         for (let i = 0; i < dramaStems.length; i++) {
             if (k.indexOf(dramaStems[i]) !== -1) { stemHit = true; break; }
         }
@@ -251,7 +265,8 @@ function isDramaCard(obj) {
             if (v.indexOf("短剧") !== -1 || v.indexOf("全集") !== -1) dramaTextHit = true;
         }
     }
-    if (playAllHit) return true;
+    // v26：「播放全集」单独出现不删（听书数据也可能带），必须有短剧/集数字段佐证
+    if (playAllHit && (stemHit || supportHit)) return true;
     if (stemHit && supportHit) return true;
     if (stemHit && dramaTextHit) return true;
     return false;
